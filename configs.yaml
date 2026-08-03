@@ -10,6 +10,50 @@ n_sample:  # sentences to subsample per train corpus (unlisted datasets use all)
   opensubtitles: 500000
 sample_seed: 42  # used only for datasets listed in n_sample (subset shuffle)
 
+model:
+  # h_dim, vocab_size come from each backbone's metadata
+  n_e: 8000  # codebook size
+  e_dim: 64  # code dimension
+  leaky_slope: 0.1  # LeakyReLU negative slope, all blocks
+  # building blocks of model, a bare Linear to the target dim is appended implicitly
+  encoder: [[512, 0.1], [512, 0.1], [128, 0.0]]  # -> e_dim
+  decoder: [[128, 0.0], [512, 0.1], [512, 0.1]]  # -> h_dim
+  classifier: [[256, 0.2], [1024, 0.2]]  # -> vocab_size (input h_hat)
+
+train:
+  seed: 42
+  num_workers: 4
+  batch_size: 128
+  n_epochs: 200
+  val_ratio: 0.2
+
+  # 3-stage codebook reinit
+  km_seed: 42
+  km_n_init: 1
+  km_batch_size: 8192
+  reinit_steps: 500  # stage 2 (K-Means reinit) trigger, in optimizer steps
+  noise_reinit_ratio: 0.1  # stage 3 (dead-code revive) over the first fraction of epochs
+  noise_init_scale: 0.1
+
+  # optimization
+  beta: 1.0  # commitment loss weight
+  lr: 3.0e-4
+  weight_decay: 0.0
+  scheduler: cosine
+  early_stopping: true
+  patience: 10
+  min_delta: 0.0
+  ckpt_save_interval: 10
+
+  # logging
+  wandb_project: VQCAE-Training-for-CAQE
+  local_log_dir: logs  # per-run dir (csv, checkpoints, resolved configs) is created under here
+  diagnose: true  # run one vanilla epoch first, logging quant_error per step (helps tune reinit_steps)
+  diag_steps_ratio: 1.5  # diagnostic epoch length = reinit_steps * this
+  pca_wandb: true  # log PCA snapshots of z_e + codebook to wandb
+  pre_reinit_pca_n: 10  # number of pre-reinit PCA snapshots, evenly spaced in (0, reinit_steps)
+  pca_ze_ratio: 1.5  # z_e sampled per PCA snapshot = n_e * this
+
 backbones:
   bert:
     hf_id: bert-base-uncased
