@@ -26,21 +26,26 @@ def read_data():
         reader.stream_and_save()
 
 
-def run_llm(dataset: str, backbone: str, cuda: int):
+def run_llm(dataset: str, backbone: str, cuda: int, family: str | None = None):
     with open("configs.yaml") as f:
         cfg = yaml.safe_load(f)
 
     llm = cfg["backbones"][backbone]
+    family = family or llm["family"]  # override, else the backbone's configured default
     hidden_cfg = {**cfg["hidden"], **llm.get("hidden", {})}  # global defaults, then override per backbone
     n_sample = cfg["n_sample"].get(dataset)  # int for train corpus, None (use all) otherwise
 
     device = mnu.resolve_device(cuda)
 
+    # suffix out_dir only when family deviates from the configured default, so the
+    # existing cache for the default family keeps its original path
+    variant = backbone if family == llm["family"] else f"{backbone}_{family}"
+
     make_hidden(
         jsonl_path=Path("data/jsonl") / f"{dataset}.jsonl",
-        family=llm["family"],
+        family=family,
         backbone=llm["hf_id"],
-        out_dir=Path("data/hidden") / dataset / backbone,
+        out_dir=Path("data/hidden") / dataset / variant,
         **hidden_cfg,
         n_sample=n_sample,
         seed=cfg["sample_seed"],
@@ -113,6 +118,7 @@ def main():
     run_llm_parser.add_argument("dataset")
     run_llm_parser.add_argument("backbone")
     run_llm_parser.add_argument("--cuda", type=int, default=0)
+    run_llm_parser.add_argument("--family", default=None)
 
     train_parser = sub.add_parser("train")
     train_parser.add_argument("backbone")
@@ -124,7 +130,7 @@ def main():
     if args.command == "read_data":
         read_data()
     elif args.command == "run_llm":
-        run_llm(args.dataset, args.backbone, args.cuda)
+        run_llm(args.dataset, args.backbone, args.cuda, args.family)
     elif args.command == "train":
         train(args)
 

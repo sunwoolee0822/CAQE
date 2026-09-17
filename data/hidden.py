@@ -103,10 +103,76 @@ def forward_mlm(model, batch: dict, fwd_bs: int, device) -> torch.Tensor:
     return torch.cat(out, dim=0)  # (sum(M_i), D)
 
 
+def collate_unmasked(
+    records: list[dict],
+    tokenizer,
+    max_length: int,
+    truncation: bool = True,
+    padding: bool = True,
+) -> dict:
+    """Tokenize a sample batch; no masking, no replication -- one row per sample.
+
+    Content token positions are recorded per sample so forward_unmasked can gather every
+    content-token hidden vector from a single forward pass per sequence.
+    """
+    texts = [rec["text"] for rec in records]
+    enc = tokenizer(
+        texts,
+        max_length=max_length,
+        truncation=truncation,
+        padding=padding,
+        return_special_tokens_mask=True,
+        return_tensors="pt",
+    )  # (tok_bs, L)
+
+    tok_ids = enc["input_ids"]
+    attn_mask = enc["attention_mask"]
+    spec_mask = enc["special_tokens_mask"]
+
+    # rows: which of the tok_bs samples each content token belongs to (row index into the batch)
+    # cols: that content token's position in the sequence
+    rows, cols = htu.make_content_mask(attn_mask, spec_mask).nonzero(as_tuple=True)
+    sample_id = torch.tensor([rec["sample_id"] for rec in records])
+
+    return {
+        "input_ids": tok_ids,  # (tok_bs, L), unmasked
+        "attention_mask": attn_mask,  # (tok_bs, L)
+        "row": rows,  # which forwarded sequence each content token belongs to
+        "sample_id": sample_id[rows],  # for tracing each copy back to its sample
+        "token_pos": cols,  # where to gather hidden after forward
+        "target_id": tok_ids[rows, cols],  # token ID at that position
+    }
+
+
+@torch.no_grad()
+def forward_unmasked(model, batch: dict, fwd_bs: int, device) -> torch.Tensor:
+    """Forward each sequence once (sub-batched by fwd_bs), then gather hidden at every content position."""
+    input_ids, attn_mask = batch["input_ids"], batch["attention_mask"]
+    row, token_pos = batch["row"], batch["token_pos"]
+
+    out = []
+    for s in range(0, input_ids.shape[0], fwd_bs):
+        # forward this chunk of sequences (unmasked)
+        e = s + fwd_bs
+        hidden = model(
+            input_ids=input_ids[s:e].to(device),
+            attention_mask=attn_mask[s:e].to(device),
+        ).hidden_states[-1]  # (C, L, D)
+
+        # gather every content-token hidden belonging to a sequence in this chunk
+        sel = (row >= s) & (row < e)
+        local_rows = (row[sel] - s).to(device)
+        cols = token_pos[sel].to(device)
+        out.append(hidden[local_rows, cols].float().cpu())
+
+    return torch.cat(out, dim=0)  # (sum(M_i), D)
+
+
 # (model class, collate, forward) for one hidden vector extraction family
 # register a new family by adding its own collate_* and forward_*
 FAMILIES = {
     "mlm": (AutoModelForMaskedLM, collate_mlm, forward_mlm),
+    "unmasked": (AutoModelForMaskedLM, collate_unmasked, forward_unmasked),
     # "ntp": (AutoModelForCausalLM, collate_ntp, forward_ntp),  # TODO
 }
 

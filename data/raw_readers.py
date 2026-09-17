@@ -71,12 +71,14 @@ class CoinCo(BaseReader):
     """CoinCo lexical substitution, for the delta-P eval.
 
     Read straight from coinco.xml: each <sent> holds a <targetsentence> and <tokens>.
-    Each content <token> (lemma + posMASC) that has <substitutions> becomes one record with its top-1 substitute.
+    Each content <token> (lemma + posMASC) that has <substitutions> becomes one record with all of its
+    substitutes, most frequent first.
         - lemma: base form of the target word, may differ from the surface word (e.g., "merge" vs "merged")
         - pos: posMASC, a Penn Treebank tag (e.g., JJ-adjective, NN-noun, VB-verb)
-    Drop a token whose lemma or top-1 substitute is multiword: delta-P masks one position, so both must be a single word.
+    Drop a token whose lemma is multiword, and drop any substitute that is multiword: delta-P masks one
+    position, so both must be a single word. A token is dropped entirely if no substitute survives that filter.
     e.g., token lemma="merge" posMASC="VBN" in "the firms were merged" with <subst lemma="combine" freq="3"/>
-        -> {"text": "the firms were merged", "lemma": "merge", "pos": "VBN", "substitute": "combine"}
+        -> {"text": "the firms were merged", "lemma": "merge", "pos": "VBN", "substitute": ["combine"]}
     """
 
     name = "coinco"
@@ -116,24 +118,30 @@ class CoinCo(BaseReader):
             for token in tokens.iter("token"):
                 lemma = token.get("lemma")
                 pos = token.get("posMASC")
+                wordform = token.get("wordform")
                 subs_el = token.find("substitutions")
                 if not lemma or not pos or subs_el is None:
                     continue
                 subs = self._rank(subs_el)
-                if not subs:
-                    continue
-                substitute = subs[0]  # top-1 (most frequent)
-                if " " in lemma or " " in substitute:  # single-word only: delta-P masks one position
+                if " " in lemma:  # single-word only: delta-P masks one position
                     continue
 
-                # e.g., -> {"text": "the firms were merged", "lemma": "merge", "pos": "VBN", "substitute": "combine"}
+                ################################################################################################
+                substitutes = [s for s in subs if " " not in s]  # drop multiword substitutes, keep the rest
+                if not substitutes:
+                    continue
+
+                # wordform: the inflected surface form as it appears in the sentence (lemma "merge" -> wordform
+                # "merged"); find_word_pos() matches lemma first, falling back to wordform when that fails
+                # e.g., -> {"text": "the firms were merged", "lemma": "merge", "wordform": "merged", "pos": "VBN", "substitute": ["combine"]}
                 yield {
                     "text": sentence,
                     "lemma": lemma,
+                    "wordform": wordform,
                     "pos": pos,
-                    "substitute": substitute,
+                    "substitute": substitutes,
                 }
-
+                ################################################################################################
 
 class NaturalStories(BaseReader):
     """Natural Stories corpus, for the reading-time eval.
@@ -165,7 +173,9 @@ class NaturalStories(BaseReader):
                     dest.write_bytes(zf.read(member))
 
     # (POS surface/item.zone[.sub]) -> (pos, item, zone, sub), e.g., "(NN sea/2.14.1)" -> ("NN", "2", "14", "1")
-    _LEAF = re.compile(r"\(([^\s()]+)\s+[^\s/()]+/(\d+)\.(\d+)(?:\.(\d+))?\)")
+    # sub is usually a digit, but hyphenated words carry the literal "word" (e.g., "(JJ long-bearded/1.55.word)"),
+    # so accept any non-delimiter run -- a \d+ sub silently dropped all 34 such zones
+    _LEAF = re.compile(r"\(([^\s()]+)\s+[^\s/()]+/(\d+)\.(\d+)(?:\.([^\s/()]+))?\)")
     _PUNCT_POS = frozenset({",", ".", ":", "``", "''", "-LRB-", "-RRB-", "#", "$"})
 
     # one penn block per sentence tree (surfaces come from the .tok lookup, loaded separately)
