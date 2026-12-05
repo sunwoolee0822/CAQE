@@ -24,9 +24,20 @@ results/
 *.jsonl
 *.ipynb
 *.log
+*.npy
+*.pkl
+*.pdf
 
 _credentials.yaml
 todo.md
 
 .DS_Store
 Thumbs.db
+
+
+playground/outputs/
+turing_test/data/
+tt_freq_kmeans/data/
+
+!summary_figs/*.png
+!summary_figs/tables/*.csv

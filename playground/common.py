@@ -1,38 +1,99 @@
-"""playground K-means 실험들의 공용 모듈: 공유 knob + fit/CoinCo 해석/unmasked forward/배정/CSV 조립.
-
-실험 스크립트 하나가 실험 하나 = CSV 하나. 여기 있는 건 모든 실험이 똑같이 쓰는 부품뿐이다.
+"""
+    common : playground 공용 모듈. backbone 선택(bb=)·경로·상수, 센트로이드 배정(assign), CoinCo 해석 함수(delta_p.py, coinco_lift.py 용)를 둔다.
+    입력 : configs.yaml (backbone 목록·설정), 실행 인자 bb=<backbone> 또는 환경변수 CAQE_BACKBONE (기본 bert)
+    K-means fit 함수(stream_batches, fit_centroids, cached_fit)는 delta_p.py 의 옛 비마스크 모드만 쓴다.
 """
 
-import csv
 import json
+import math
+import os
 import random
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
+import pandas as pd
 import torch
 import yaml
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
 from sklearn.cluster import MiniBatchKMeans
 from tqdm import tqdm
-from transformers import AutoModelForMaskedLM, AutoTokenizer
+from transformers import AutoModelForCausalLM, AutoModelForMaskedLM
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from data.chunk_loader import make_loader, split_chunks  # noqa: E402
-# from train.model import VQCAE  # noqa: E402
+from data.hidden_utils import load_tokenizer  # noqa: E402
 
 BACKBONE = "bert_unmasked"  # data/hidden/<ds>/<BACKBONE> cache dir + output filename tag
-HF_BACKBONE = "bert"  # configs.yaml backbones key (hf_id, tokenizer) -- BACKBONE isn't a real backbone entry
+# 모델 선택: 모든 playground 스크립트 공통.  `python s_cluster.py m1 bb=roberta`  또는  `CAQE_BACKBONE=roberta python ...`  (기본 bert)
+HF_BACKBONE = next((a[3:] for a in sys.argv[1:] if a.startswith("bb=")), os.environ.get("CAQE_BACKBONE", "bert"))  # configs.yaml backbones key
 SUBSAMPLE = None  # fit에 쓸 hidden row 수, None이면 train split 전량
-# CKPT = ROOT / "logs" / "roberta_n8000_re500_ep200_08040326" / "checkpoints" / "roberta_n8000_re500_ep200_08040326.pt"
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+ALPHA = 0.01  # 스무딩 add-α. S_cluster 와 S_freq 의 주 열, ΔP, lift, 튜링 테스트가 전부 이 값을 읽는다 (근거: alpha_select.py loo)
 
 CONFIG = yaml.safe_load((ROOT / "configs.yaml").read_text())
-K = CONFIG["model"]["n_e"]  
-VOCAB = AutoTokenizer.from_pretrained(CONFIG["backbones"][HF_BACKBONE]["hf_id"]).vocab_size
-OUT_DIR = Path(__file__).parent / "outputs"
-TAG = "full" if SUBSAMPLE is None else f"sub{SUBSAMPLE}"
+K = CONFIG["model"]["n_e"]  # fit_centroids 기본 K (configs model.n_e)
+assert HF_BACKBONE in CONFIG["backbones"], f"모르는 backbone {HF_BACKBONE!r} (configs.yaml backbones: {list(CONFIG['backbones'])})"
+IS_NTP = CONFIG["backbones"][HF_BACKBONE]["family"] == "ntp"  # causal LM (opt, llama): 마스킹 없이 자리 p_j − 1 의 히든으로 p_j 를 예측
+_TOK = load_tokenizer(CONFIG["backbones"][HF_BACKBONE]["hf_id"])
+VOCAB = len(_TOK)  # 추가 토큰 포함 (bert 30,522 그대로; modernbert 는 vocab_size 50,280 < len 50,368)
+WORDPIECE = type(_TOK.backend_tokenizer.model).__name__ == "WordPiece"  # BERT 식 ## 꼬리 표기. 아니면(BPE) head/tail 을 토큰이 아니라 자리 j 로 가른다
+OUT_DIR = Path(__file__).parent / "outputs" / HF_BACKBONE  # 모델마다 outputs/<backbone>/ (bert 포함)
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+
+# 그림 색 --------------------------------------------------------------------------
+# 모든 그림 (CoinCo, 튜링 테스트, summary_figs) 이 여기서 색을 가져온다: `pal = cm.PAL`. 같은 것은 어느 그림에서나 같은 색이다.
+#   backbone   MLM = 파랑 계열, NTP = 금색 계열 (빨강·주황은 S_cluster 와 헷갈려 쓰지 않는다)
+#   정보량      S_freq = 회색, S_llm = 초록, S_cluster = 빨강 (문맥 창 센트로이드는 보라)
+#   AI 증인    gpt-4.5 = 청록, llama-405b = 자주, eliza = 갈색, gpt-4o = 올리브, 인간 = 검정. quinn 이 진하고 minimal 이 연하다.
+def _colors():
+    BACKBONES = ["bert", "roberta", "modernbert", "gpt2_large", "opt", "llama3_3b", "llama3_8b", "qwen2.5_7b"]
+    MLM, NTP = BACKBONES[:3], BACKBONES[3:]
+    BACKBONE = dict(zip(BACKBONES, ["#08306b", "#2171b5", "#6baed6", "#5c4400", "#8a6800", "#b88c00", "#dcb21a", "#efd564"]))
+
+    # 정보량. S_llm 은 문맥이 달라도 같은 초록이고 선 모양으로만 구분한다.
+    S_FREQ, S_LLM, S_CLUSTER = "#7a7976", "#2e8b3d", "#c0392b"
+    MEASURE = {"S_freq": S_FREQ, "S_llm": S_LLM, "S_cluster": S_CLUSTER}
+    MEASURE_STYLE = {"S_freq": dict(color=S_FREQ, marker="s", ls=":"), "S_llm": dict(color=S_LLM, marker="^", ls="--"), "S_cluster": dict(color=S_CLUSTER, marker="o", ls="-")}
+    CENTROID = {"cluster": "#c0392b", "cluster_m1": "#e8908a", "ctx256": "#9b59b6", "ctx512": "#4a235a"}  # S_cluster 의 센트로이드 종류
+    K_CMAP = "Reds"  # S_cluster 를 K 별로 나눠 그릴 때 (K 가 클수록 진하다)
+
+    # 튜링 테스트의 증인 (승률 높은 순)
+    AIS = ["gpt-4.5_quinn", "llama-405b_quinn", "llama-405b_minimal", "gpt-4.5_minimal", "eliza", "gpt-4o_minimal"]
+    AI = {"human": "#222222", "gpt-4.5_quinn": "#00695c", "gpt-4.5_minimal": "#4db6ac", "llama-405b_quinn": "#ad1457", "llama-405b_minimal": "#f06292",
+          "eliza": "#6d4c41", "gpt-4o_minimal": "#9e9d24"}
+    return SimpleNamespace(BACKBONES=BACKBONES, MLM=MLM, NTP=NTP, BACKBONE=BACKBONE, S_FREQ=S_FREQ, S_LLM=S_LLM, S_CLUSTER=S_CLUSTER, MEASURE=MEASURE, MEASURE_STYLE=MEASURE_STYLE, CENTROID=CENTROID, K_CMAP=K_CMAP, AIS=AIS, AI=AI)
+
+
+PAL = _colors()
 _PUNCT = ".,!?;:\"'()[]"
+
+
+def cache_name(ctx=None):
+    """이 backbone 의 예측 자리 히든 캐시 폴더 이름 (data/hidden/<ds>/<여기>). main.py run_llm 의 이름 규칙과 같다.
+
+    MLM: <bb>_mlm_l2r, <bb>_mlm_l2r_ctx{N}   (python main.py run_llm <ds> <bb> --family mlm_l2r[_ctx{N}])
+    NTP: <bb>,     <bb>_ntp_ctx{N}   (python main.py run_llm <ds> <bb> [--family ntp_ctx{N}])
+    """
+    if IS_NTP:
+        return HF_BACKBONE if ctx is None else f"{HF_BACKBONE}_ntp_ctx{ctx}"
+    return f"{HF_BACKBONE}_mlm_l2r" + ("" if ctx is None else f"_ctx{ctx}")
+
+
+def mlm_head(model):
+    """AutoModelForMaskedLM 의 (마지막 층 히든 -> vocab logit) 헤드. 모델마다 속성 이름이 다르다."""
+    if hasattr(model, "cls"):  # BERT
+        return model.cls
+    if hasattr(model, "lm_head"):  # RoBERTa
+        return model.lm_head
+    if hasattr(model, "head") and hasattr(model, "decoder"):  # ModernBERT
+        return lambda h: model.decoder(model.head(h))
+    raise NotImplementedError(f"MLM head 를 모르는 모델: {type(model).__name__}")
 
 
 # K-means fit --------------------------------------------------
@@ -228,17 +289,23 @@ def word_jobs(records, resolved):
 
 @torch.no_grad()
 def word_hidden(jobs, tokenizer, hf_id, max_length, fwd_bs, masked=False):
-    """job들의 hidden: 추출기(data/hidden.py)와 동일한 로드·forward 설정. (keys, (n, 768)).
+    """job들의 hidden: 추출기(data/hidden.py)와 동일한 로드·forward 설정. (keys, (n, D)).
 
-    masked=False(기본)면 unmasked -- 마스킹만 없을 뿐 나머지는 추출기와 동일.
-    masked=True면 그 위치를 [MASK]로 바꿔 넣고 forward (counts 표를 만든 것과 같은 조건).
+    MLM: masked=False(기본)면 unmasked -- 마스킹만 없을 뿐 나머지는 추출기와 동일.
+         masked=True면 그 위치를 [MASK]로 바꿔 넣고 forward (counts 표를 만든 것과 같은 조건).
+    NTP (causal LM): 마스킹이 없다. 그 위치의 토큰을 예측하는 히든, 곧 자리 pos − 1 의 히든을 읽는다 (data/hidden.py forward_ntp 와 같다).
+         그 자리는 왼쪽 문맥만 보므로 타겟과 그 뒤는 원래 안 보인다. masked=True 만 지원한다 (캐시 이름의 "masked" 는 "타겟을 안 본 히든" 이라는 뜻으로 그대로 쓴다).
     """
-    model = AutoModelForMaskedLM.from_pretrained(hf_id, output_hidden_states=True, dtype=torch.bfloat16)
+    if IS_NTP:
+        assert masked, "NTP 는 예측 자리 히든(masked=True)만 지원한다"
+        model = AutoModelForCausalLM.from_pretrained(hf_id, output_hidden_states=True, dtype=torch.bfloat16)
+    else:
+        model = AutoModelForMaskedLM.from_pretrained(hf_id, output_hidden_states=True, dtype=torch.bfloat16)
     model.eval().to(DEVICE)
 
     keys = list(jobs)
     out = []
-    desc = "masked forward" if masked else "unmasked forward"
+    desc = "ntp forward (hidden at pos - 1)" if IS_NTP else ("masked forward" if masked else "unmasked forward")
     for s in tqdm(range(0, len(keys), fwd_bs), desc=desc):
         chunk = keys[s : s + fwd_bs]
         enc = tokenizer(
@@ -254,15 +321,24 @@ def word_hidden(jobs, tokenizer, hf_id, max_length, fwd_bs, masked=False):
         ids = torch.tensor([jobs[k] for k in chunk])
         assert (enc["input_ids"][torch.arange(len(chunk)), pos] == ids).all()
 
-        if masked:
-            enc["input_ids"][torch.arange(len(chunk)), pos] = tokenizer.mask_token_id
-
-        hidden = model(
-            input_ids=enc["input_ids"].to(DEVICE),
-            attention_mask=enc["attention_mask"].to(DEVICE),
-        ).hidden_states[-1]
+        if IS_NTP:
+            assert (pos >= 1).all(), "자리 0 의 토큰은 왼쪽 문맥이 없다 (BOS 누락)"
+            hidden = model.base_model(  # LM head 없이 디코더만 (추출기 forward_ntp 와 같은 호출)
+                input_ids=enc["input_ids"].to(DEVICE),
+                attention_mask=enc["attention_mask"].to(DEVICE),
+                output_hidden_states=True,
+            ).hidden_states[-1]
+            read = pos - 1
+        else:
+            if masked:
+                enc["input_ids"][torch.arange(len(chunk)), pos] = tokenizer.mask_token_id
+            hidden = model(
+                input_ids=enc["input_ids"].to(DEVICE),
+                attention_mask=enc["attention_mask"].to(DEVICE),
+            ).hidden_states[-1]
+            read = pos
         rows = torch.arange(hidden.shape[0], device=DEVICE)
-        out.append(hidden[rows, pos.to(DEVICE)].float().cpu())
+        out.append(hidden[rows, read.to(DEVICE)].float().cpu())
     return keys, torch.cat(out)
 
 
@@ -271,7 +347,7 @@ def coinco_setup(masked=True):
     """
     hf_id = CONFIG["backbones"][HF_BACKBONE]["hf_id"]
     hcfg = {**CONFIG["hidden"], **CONFIG["backbones"][HF_BACKBONE].get("hidden", {})}
-    tokenizer = AutoTokenizer.from_pretrained(hf_id)
+    tokenizer = load_tokenizer(hf_id)  # 추출기와 같은 토크나이저 (causal LM: 시작 토큰·pad 설정 포함; MLM 은 AutoTokenizer 그대로)
     special_ids = set(tokenizer.all_special_ids)
 
     records = [json.loads(line) for line in (ROOT / "data" / "jsonl" / "coinco.jsonl").open()]
@@ -364,7 +440,7 @@ def coinco_negatives(records, resolved, masked=True, seed=NEG_SEED):
     """
     hf_id = CONFIG["backbones"][HF_BACKBONE]["hf_id"]
     hcfg = {**CONFIG["hidden"], **CONFIG["backbones"][HF_BACKBONE].get("hidden", {})}
-    tokenizer = AutoTokenizer.from_pretrained(hf_id)
+    tokenizer = load_tokenizer(hf_id)  # 추출기와 같은 토크나이저 (causal LM: 시작 토큰·pad 설정 포함; MLM 은 AutoTokenizer 그대로)
     special_ids = set(tokenizer.all_special_ids)
 
     negs = build_negatives(records, resolved, tokenizer, hcfg["max_length"], special_ids, seed=seed)
@@ -430,6 +506,97 @@ def topn_rates(valid_records, cluster_of, neg_cluster_of, n):
     return pair_rate, any_rate, neg_rate, n_pairs, n_neg_pairs, n_records
 
 
+# 중복 센트로이드 --------------------------------------------------
+
+
+def merge_radius(cent):
+    """float32 로 잰 제곱거리 ||c||² − 2h·c 의 반올림 오차 크기에서 정한 '같은 점' 반경 r (r² = 4 · eps32 · √D · 평균 ||c||²).
+
+    이보다 가까운 두 센트로이드는 배정할 때 어느 쪽이 더 가까운지 float32 로 구별되지 않는다 (gpt2_large: r ≈ 0.07, 히든 노름 ≈ 30).
+    """
+    c = cent.double()
+    return float((4 * torch.finfo(torch.float32).eps * math.sqrt(c.shape[1]) * (c * c).sum(1).mean()).sqrt())
+
+
+def dedup(cent, cnt, V=None, cache=None):
+    """구별되지 않는 센트로이드들을 한 클러스터로 합친다 -> (canon, 합친 cnt).
+
+    K-means 의 랜덤 init 가 (거의) 똑같은 히든 행을 여러 번 뽑으면 한 점 주위에 센트로이드가 여러 개 남는다. NTP 에서 흔하다: 문장 첫
+    단어가 같으면 둘째 자리를 예측하는 히든이 문장마다 완전히 같기 때문이다. 그 점들이 그중 어느 번호로 배정되는지는 행렬곱의 반올림
+    (장치·배치)에 따라 갈려서, 카운트 표에서는 14,610 개가 간 번호가 있고 0 개가 간 번호가 있는데 재는 쪽이 0 개짜리로 떨어지면 그 자리가
+    unseen 이 된다. 그래서
+      1) 서로 거리가 merge_radius 안인 센트로이드를 한 묶음으로 잇고 (단일 연결),
+      2) 그러고도 카운트가 0 인 묶음은 가장 가까운 비어 있지 않은 묶음에 붙인다 (갱신된 적 없는 센트로이드는 init 로 뽑힌 학습 행 그
+         자체인데, 그 행조차 다른 번호로 갔다는 것은 구별되지 않는 이웃이 있었다는 뜻이다).
+    묶음의 대표 번호는 카운트가 가장 큰 것이고, 카운트는 대표에 합친다. 거리는 float64 로 잰다.
+      canon : (K,) long. 배정 결과 c 를 canon[c] 로 바꿔 쓴다.
+      cnt   : c, t, n, n_c 를 대표 번호 기준으로 합친 사본.
+      cache : canon 을 저장해 둘 경로 (K = 16000 은 K × K 거리 계산이 수십 초 걸린다).
+    """
+    K = len(cent)
+    V = cnt["V"] if V is None else V
+    n_c0 = cnt["n_c"].long().cpu()
+    if cache is not None and Path(cache).exists():
+        canon = torch.load(cache, weights_only=True)
+    else:
+        c64 = cent.detach().cpu().double()
+        sq = (c64 * c64).sum(1)
+        r2 = merge_radius(cent) ** 2
+        rows, cols = [], []
+        for s0 in range(0, K, 1024):
+            dd = sq[s0 : s0 + 1024, None] + sq[None] - 2 * c64[s0 : s0 + 1024] @ c64.T
+            a, b = (dd < r2).nonzero(as_tuple=True)
+            rows.append((a + s0).numpy()); cols.append(b.numpy())
+        rows, cols = np.concatenate(rows), np.concatenate(cols)
+        grp = connected_components(coo_matrix((np.ones(len(rows), dtype=np.int8), (rows, cols)), shape=(K, K)), directed=False)[1]
+        rep = pd.Series(n_c0.numpy()).groupby(grp).idxmax().values  # 묶음 -> 대표 번호 (카운트 최대)
+        canon = torch.from_numpy(rep[grp]).long()
+        n_grp = torch.zeros(K, dtype=torch.long).index_add_(0, canon, n_c0)
+        empty, full = (n_grp[canon] == 0).nonzero().squeeze(1), (n_grp > 0).nonzero().squeeze(1)
+        if len(empty) and len(full):
+            f64, fsq = c64[full], sq[full][None]
+            j = torch.cat([(sq[empty[s0 : s0 + 512], None] + fsq - 2 * c64[empty[s0 : s0 + 512]] @ f64.T).argmin(1) for s0 in range(0, len(empty), 512)])
+            canon[empty] = full[j]
+        if cache is not None:  # 여러 작업이 같은 폴더를 동시에 쓸 수 있어 임시 파일에 쓴 뒤 바꿔치기한다
+            tmp = Path(str(cache) + f".tmp{os.getpid()}")
+            torch.save(canon, tmp)
+            os.replace(tmp, cache)
+    if bool((canon == torch.arange(K)).all()):
+        return canon, cnt
+    flat = canon[cnt["c"].long().cpu()] * V + cnt["t"].long().cpu()
+    uniq, idx = torch.unique(flat, return_inverse=True)
+    n = torch.zeros(len(uniq), dtype=torch.long).index_add_(0, idx, cnt["n"].long().cpu())
+    n_c = torch.zeros(K, dtype=torch.long).index_add_(0, canon, n_c0)
+    assert int(n.sum()) == int(cnt["n"].long().sum()) and int(n_c.sum()) == int(n_c0.sum())
+    return canon, {**cnt, "c": uniq // V, "t": uniq % V, "n": n, "n_c": n_c}
+
+
+@torch.no_grad()
+def nearest(h, cent, canon=None, bs=16384):
+    """h (n, D) 의 최근접 센트로이드 번호 (n,) long (h 와 같은 장치). canon 을 주면 중복 센트로이드를 대표 번호로 모은다 (dedup)."""
+    cent = cent.to(h.device)
+    cent_sq = (cent * cent).sum(1)[None]
+    c = torch.cat([(cent_sq - 2 * h[s : s + bs] @ cent.T).argmin(1) for s in range(0, len(h), bs)])
+    return c if canon is None else canon.to(c.device)[c]
+
+
+# 카운트 표 조회 --------------------------------------------------
+
+
+def count_lookup(cnt, c, t, V):
+    """희소 카운트 표 cnt (c, t, n) 에서 (클러스터 c_i, 토큰 t_i) 쌍의 횟수 n(c_i, t_i), 없으면 0. (len(c),) int64.
+
+    K × |V| 표를 통째로 만들지 않고 복합 키 c·V + t 를 정렬해 이분 탐색한다 (qwen 의 K = 16000 은 통짜 표가 19GB).
+    """
+    dev = c.device
+    flat = cnt["c"].long().to(dev) * V + cnt["t"].long().to(dev)
+    order = torch.argsort(flat)
+    flat, n = flat[order], cnt["n"].long().to(dev)[order]
+    q = c.long() * V + t.long()
+    pos = torch.searchsorted(flat, q).clamp_max(len(flat) - 1)
+    return torch.where(flat[pos] == q, n[pos], torch.zeros_like(q))
+
+
 # 배정 --------------------------------------------------
 
 
@@ -440,212 +607,3 @@ def assign(H, centroids, bs=4096):
         return torch.cat(
             [torch.cdist(H[s : s + bs].to(DEVICE), centroids).argmin(dim=1).cpu() for s in range(0, len(H), bs)]
         )
-
-
-# P(w|c) counts / BERT 기준선 --------------------------------------------------
-
-_CONT_MASK = None
-
-
-def continuation_mask():
-    """VOCAB 크기 bool 텐서, True면 '##'로 시작하는 continuation wordpiece (단어의 첫 조각이 아님).
-    타겟/대체어는 전부 단일(첫) 토큰이라, counts 분모에 continuation piece가 섞이면 불공정한 비교가 된다.
-    """
-    global _CONT_MASK
-    if _CONT_MASK is None:
-        tokenizer = AutoTokenizer.from_pretrained(CONFIG["backbones"][HF_BACKBONE]["hf_id"])
-        toks = tokenizer.convert_ids_to_tokens(range(VOCAB))
-        _CONT_MASK = torch.tensor([t.startswith("##") for t in toks])
-    return _CONT_MASK
-
-
-def build_counts(k, centroids, cache, first_token_only=True):
-    """K개 cluster x VOCAB 카운트 표: cluster c에 배정된 위치들의 정답 토큰 분포. 캐시 있으면 로드.
-
-    first_token_only=True(기본)면 '##' continuation piece는 세지 않는다 -- P(w|c) 분모를
-    "단어(첫 토큰) 후보"만으로 한정해서 BERT MLM softmax(역시 사실상 한 토큰 예측)와 공정하게 비교되게.
-    """
-    if cache.exists():
-        print(f"counts <- {cache}")
-        return torch.load(cache, weights_only=True)
-
-    cont = continuation_mask() if first_token_only else None
-    counts = torch.zeros(k, VOCAB, dtype=torch.long)
-    for h, t in tqdm(stream_batches(with_target=True), total=n_stream_batches(), desc=f"counting (K={k})"):
-        if first_token_only:
-            keep = ~cont[t]
-            h, t = h[keep], t[keep]
-        cid = assign(h, centroids)
-        idx = cid.long() * VOCAB + t.long()
-        counts.view(-1).index_add_(0, idx, torch.ones(idx.shape[0], dtype=torch.long))
-    OUT_DIR.mkdir(exist_ok=True)
-    torch.save(counts, cache)
-    print(f"counts -> {cache}")
-    return counts
-
-
-@torch.no_grad()
-def bert_target_sub_probs(records, resolved, negs=None):
-    """valid record별 BERT MLM 기준선: 원본 문장의 타겟 위치를 [MASK]하고 forward, softmax한 분포에서
-    타겟/대체어(+negs가 주어지면 negative도) 확률+순위만 뽑아 캐싱 (vocab 전체 분포는 버림 -- 필요한
-    값만 압축 저장). K와 무관 (센트로이드/클러스터링 관련 없이 BERT 자체 예측), 한 번만 계산해서 재사용.
-
-    negs: records/resolved와 같은 길이/인덱스의 negative 리스트 (cm.coinco_negatives의 반환값 negs).
-    주어지면 같은 softmax 분포에서 negative들도 점수 매겨 함께 반환 (추가 forward 없음).
-
-    반환: [{"tar_p", "tar_rank", "subs": [{"sub_id","p","rank"}, ...],
-            "negs": [{"neg_id","p","rank"}, ...]}, ...] (valid record 순서, masked=True)
-    """
-    tag = "_negs" if negs is not None else ""
-    cache = OUT_DIR / f"coinco_bert_probs_{HF_BACKBONE}{tag}.pt"
-    if cache.exists():
-        d = torch.load(cache, weights_only=False)
-        print(f"bert probs <- {cache}  ({len(d):,} records)")
-        return d
-
-    hf_id = CONFIG["backbones"][HF_BACKBONE]["hf_id"]
-    hcfg = {**CONFIG["hidden"], **CONFIG["backbones"][HF_BACKBONE].get("hidden", {})}
-    tokenizer = AutoTokenizer.from_pretrained(hf_id)
-    model = AutoModelForMaskedLM.from_pretrained(hf_id, dtype=torch.bfloat16)
-    model.eval().to(DEVICE)
-
-    valid = [
-        (rec, res, negs[i] if negs is not None else [])
-        for i, (rec, res) in enumerate(zip(records, resolved))
-        if res["status"] is None
-    ]
-    fwd_bs = hcfg["fwd_bs"]
-    out = []
-    for s in tqdm(range(0, len(valid), fwd_bs), desc="BERT MLM baseline"):
-        chunk = valid[s : s + fwd_bs]
-        enc = tokenizer(
-            [rec["text"] for rec, res, ns in chunk],
-            max_length=hcfg["max_length"],
-            truncation=True,
-            padding=True,
-            return_tensors="pt",
-        )
-        pos = torch.tensor([res["tok_pos"] for rec, res, ns in chunk])
-        rows = torch.arange(len(chunk))
-        tar_ids = torch.tensor([res["tar_id"] for rec, res, ns in chunk])
-        assert (enc["input_ids"][rows, pos] == tar_ids).all()
-        enc["input_ids"][rows, pos] = tokenizer.mask_token_id
-
-        logits = model(
-            input_ids=enc["input_ids"].to(DEVICE),
-            attention_mask=enc["attention_mask"].to(DEVICE),
-        ).logits
-        probs = logits[rows.to(DEVICE), pos.to(DEVICE)].float().softmax(dim=-1)  # (chunk, VOCAB)
-        ranks = torch.argsort(torch.argsort(probs, dim=-1, descending=True), dim=-1) + 1  # (chunk, VOCAB)
-
-        for j, (rec, res, ns) in enumerate(chunk):
-            subs = [
-                {"sub_id": s["sub_id"], "p": probs[j, s["sub_id"]].item(), "rank": ranks[j, s["sub_id"]].item()}
-                for s in res["subs"]
-                if s["sub_id"] is not None
-            ]
-            neg_scores = [
-                {"neg_id": n["neg_id"], "p": probs[j, n["neg_id"]].item(), "rank": ranks[j, n["neg_id"]].item()}
-                for n in ns
-            ]
-            out.append(
-                {
-                    "tar_p": probs[j, res["tar_id"]].item(),
-                    "tar_rank": ranks[j, res["tar_id"]].item(),
-                    "subs": subs,
-                    "negs": neg_scores,
-                }
-            )
-
-    OUT_DIR.mkdir(exist_ok=True)
-    torch.save(out, cache)
-    print(f"bert probs -> {cache}  ({len(out):,} records)")
-    return out
-
-
-def smoothed_prob(n, N_c, p_global, m):
-    """P(w|c) with global-frequency-weighted prior (kmeans_entropy.py와 동일한 스무딩):
-
-        P(w|c) = (n_wc + m * p_global(w)) / (N_c + m)
-
-    uniform add-alpha(균등 prior)와 달리, 한 번도 안 나온 두 단어라도 p_global이 다르면
-    서로 다른 확률을 받는다 (uniform이면 둘 다 정확히 같은 floor 값이 되어 tie가 생김).
-
-    n, p_global: 같은 shape로 broadcast 가능한 카운트/전역확률 (스칼라 하나~(VOCAB,) 벡터 전체 아무거나).
-    N_c: 그 cluster의 총 카운트 (스칼라).
-    """
-    return (n + m * p_global) / (N_c + m)
-
-
-# def load_vqcae(ckpt_path=CKPT):
-#     """run 폴더의 config snapshot으로 VQCAE를 짓고 ckpt weight 로드."""
-#     model_cfg = yaml.safe_load((ckpt_path.parents[1] / "configs.yaml").read_text())["model"]
-#     model = VQCAE(model_cfg).to(DEVICE)
-#     model.load_state_dict(torch.load(ckpt_path, map_location=DEVICE, weights_only=False)["model"])
-#     return model.eval()
-
-
-# @torch.no_grad()
-# def vq_codes(H, vqcae, bs=4096):
-#     """row별 VQCAE code index (encode -> quantize), (n,)."""
-#     return torch.cat([vqcae.quantize(vqcae.encode(H[s : s + bs].to(DEVICE)))[2].cpu() for s in range(0, len(H), bs)])
-
-
-# @torch.no_grad()
-# def encode_ze(H, vqcae, bs=4096):
-#     """row별 encoder 출력 z_e, (n, e_dim)."""
-#     return torch.cat([vqcae.encode(H[s : s + bs].to(DEVICE)).cpu() for s in range(0, len(H), bs)])
-
-
-# CSV --------------------------------------------------
-
-
-def write_csv(records, resolved, keys, assigned, out_path):
-    """배정 축들({이름: keys 순서의 id 텐서})을 CSV로 저장하고 same_* 비율 print.
-
-    축 이름 name마다 열 3개: name(tar) / name(sub) / same_name. record당 substitute 개수만큼 행이 나온다
-    (record 순서 -> 그 안에서 substitute 순서).
-    """
-    of_job = {name: {k: int(c) for k, c in zip(keys, ids)} for name, ids in assigned.items()}
-    pairs = [(name, f"same_{name}") for name in assigned]
-
-    cols = ["tar", "sub"]
-    for name, same in pairs:
-        cols += [f"{name}(tar)", f"{name}(sub)", same]
-    cols.append("status")
-
-    rows = []
-    for rec, res in zip(records, resolved):
-        if res["status"] is not None:
-            row = dict.fromkeys(cols, "")
-            row.update(tar=rec["lemma"], status=res["status"])
-            rows.append(row)
-            continue
-
-        tar_key = (rec["text"], res["tok_pos"])
-        tar_vals = {f"{name}(tar)": of_job[name][tar_key] for name, _ in pairs}
-        for s in res["subs"]:
-            row = dict.fromkeys(cols, "")
-            row.update(tar=rec["lemma"], sub=s["substitute"], **tar_vals)
-            if s["sub_id"] is None:
-                row["status"] = "sub_untokenizable"
-                rows.append(row)
-                continue
-            sub_key = (sub_sentence(rec["text"], res["word_pos"], s["substitute"]), s["sub_pos"])
-            row["status"] = "ok"
-            for name, same in pairs:
-                row[f"{name}(sub)"] = of_job[name][sub_key]
-                row[same] = int(of_job[name][tar_key] == of_job[name][sub_key])
-            rows.append(row)
-
-    OUT_DIR.mkdir(exist_ok=True)
-    with out_path.open("w", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
-        w.writerow(cols)
-        w.writerows([row[c] for c in cols] for row in rows)
-
-    ok = [row for row in rows if row["status"] == "ok"]
-    print(f"CSV -> {out_path}")
-    print(f"records {len(rows):,} / ok {len(ok):,}")
-    for _, same in pairs:
-        print(f"{same:<16} = {sum(row[same] for row in ok) / len(ok):.4f}")

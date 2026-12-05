@@ -81,3 +81,14 @@ backbones:
     hidden:
       max_length: 2048
       fwd_bs: 128
+  gpt2_large:
+    hf_id: openai-community/gpt2-large
+    family: ntp
+    hidden:
+      max_length: 1024  # GPT-2 position limit
+  qwen2.5_7b:
+    hf_id: Qwen/Qwen2.5-7B
+    family: ntp
+    hidden:
+      max_length: 2048
+      fwd_bs: 32
